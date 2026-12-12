@@ -4,32 +4,172 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test:
+  verify:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+    timeout-minutes: 20
 
-      - uses: actions/setup-go@v5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
 
-      - name: gofmt
+      # Failures in this workflow are reported as annotations (::error::) so the
+      # exact reason is visible on the run page and through the API, without
+      # needing to download logs.
+      - name: Install annotation helpers
         run: |
-          unformatted="$(gofmt -l .)"
-          if [ -n "$unformatted" ]; then
-            echo "These files are not gofmt-ed:"
-            echo "$unformatted"
-            exit 1
+          cat > "$RUNNER_TEMP/ci-helpers.sh" <<'EOF'
+          #!/usr/bin/env bash
+          # annotate <title> <body> — publish a failure annotation with the full
+          # detail, escaping the characters GitHub treats specially.
+          annotate() {
+            local title="$1" body="$2"
+            body="${body:0:60000}"
+            body="${body//'%'/%25}"
+            body="${body//$'\r'/%0D}"
+            body="${body//$'\n'/%0A}"
+            echo "::error title=${title}::${body}"
+          }
+
+          # run_check <name> <command...> — run a command, tee its output to the
+          # log, and annotate with the captured output when it fails.
+          run_check() {
+            local name="$1"; shift
+            local log="$RUNNER_TEMP/check-${name// /_}.log"
+            local rc=0
+            set +e
+            "$@" > "$log" 2>&1
+            rc=$?
+            set -e
+            echo "::group::${name}"
+            cat "$log"
+            echo "::endgroup::"
+            if [ "$rc" -ne 0 ]; then
+              annotate "${name}" "$(tail -c 60000 "$log")"
+              return "$rc"
+            fi
+            return 0
+          }
+          EOF
+          echo "helpers written to $RUNNER_TEMP/ci-helpers.sh"
+
+      - name: Toolchain info
+        run: |
+          go version
+          echo "GOROOT=$(go env GOROOT)"
+          echo "GOVERSION=$(go env GOVERSION)"
+          echo "GOFLAGS=$(go env GOFLAGS)"
+          echo "GOTOOLCHAIN=$(go env GOTOOLCHAIN)"
+          echo "commit=$(git rev-parse --short HEAD)"
+          gofmt -h 2>&1 | head -n 2 || true
+
+      - name: gofmt
+        id: gofmt
+        continue-on-error: true
+        run: |
+          source "$RUNNER_TEMP/ci-helpers.sh"
+          set +e
+          listed="$(gofmt -l . 2>&1)"
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ] && [ -z "$listed" ]; then
+            echo "All Go files are gofmt-ed."
+            exit 0
           fi
 
-      - name: vet
-        run: go vet ./...
+          report="$RUNNER_TEMP/gofmt-report.txt"
+          {
+            echo "gofmt exited with $rc"
+            echo
+            echo "Unformatted files:"
+            printf '%s\n' "$listed"
+            echo
+            for f in $listed; do
+              echo "=== gofmt -d $f"
+              gofmt -d "$f" || true
+              echo
+            done
+          } > "$report" 2>&1
+          cat "$report"
+          annotate "gofmt" "$(cat "$report")"
+          exit 1
 
-      - name: build
-        run: go build ./...
+      - name: go mod tidy
+        id: tidy
+        continue-on-error: true
+        run: |
+          source "$RUNNER_TEMP/ci-helpers.sh"
+          run_check "go mod tidy" go mod tidy -diff
 
-      - name: test
-        run: go test -race -count=1 ./...
+      - name: go vet
+        id: vet
+        continue-on-error: true
+        run: |
+          source "$RUNNER_TEMP/ci-helpers.sh"
+          run_check "go vet" go vet ./...
+
+      - name: go build
+        id: build
+        continue-on-error: true
+        run: |
+          source "$RUNNER_TEMP/ci-helpers.sh"
+          run_check "go build" go build ./...
+
+      - name: go test
+        id: test
+        continue-on-error: true
+        run: |
+          source "$RUNNER_TEMP/ci-helpers.sh"
+          if run_check "go test" go test -count=1 ./...; then
+            exit 0
+          fi
+          # Re-run verbosely so the annotation carries the per-test detail.
+          run_check "go test (verbose)" go test -count=1 -v ./... || true
+          exit 1
+
+      - name: go test -race
+        id: race
+        continue-on-error: true
+        run: |
+          source "$RUNNER_TEMP/ci-helpers.sh"
+          run_check "go test -race" go test -race -count=1 ./...
+
+      - name: Result
+        if: always()
+        env:
+          GOFMT: ${{ steps.gofmt.outcome }}
+          TIDY: ${{ steps.tidy.outcome }}
+          VET: ${{ steps.vet.outcome }}
+          BUILD: ${{ steps.build.outcome }}
+          TEST: ${{ steps.test.outcome }}
+          RACE: ${{ steps.race.outcome }}
+        run: |
+          failed=""
+          for entry in "gofmt:$GOFMT" "tidy:$TIDY" "vet:$VET" "build:$BUILD" "test:$TEST" "race:$RACE"; do
+            name="${entry%%:*}"
+            outcome="${entry#*:}"
+            printf '%-8s %s\n' "$name" "$outcome"
+            if [ "$outcome" = "failure" ]; then
+              failed="$failed $name"
+            fi
+          done
+          if [ -n "$failed" ]; then
+            echo "::error title=CI result::Failed checks:${failed}"
+            exit 1
+          fi
+          echo "All checks passed."
