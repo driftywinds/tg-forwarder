@@ -7,6 +7,7 @@ import (
 
 // session holds the pending messages for one admin mid-recording.
 type session struct {
+	id            int64 // unique per /begin, used to bind the ✅ Done button
 	messages      []BundleMessage
 	debounceTimer *time.Timer
 }
@@ -14,6 +15,7 @@ type session struct {
 // SessionStore is a thread-safe map of adminID → active recording session.
 type SessionStore struct {
 	mu       sync.Mutex
+	nextID   int64
 	sessions map[int64]*session
 }
 
@@ -27,8 +29,21 @@ func (s *SessionStore) Begin(adminID int64) bool {
 	if _, active := s.sessions[adminID]; active {
 		return false // already recording
 	}
-	s.sessions[adminID] = &session{}
+	s.nextID++
+	s.sessions[adminID] = &session{id: s.nextID}
 	return true
+}
+
+// SessionID returns the id of the admin's active session, or 0 when none is
+// active. The ✅ Done button carries the id it was created for, so a button
+// left over from an earlier bundle can never save a newer one.
+func (s *SessionStore) SessionID(adminID int64) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sess, ok := s.sessions[adminID]; ok {
+		return sess.id
+	}
+	return 0
 }
 
 func (s *SessionStore) IsRecording(adminID int64) bool {
@@ -49,12 +64,13 @@ func (s *SessionStore) IsRecording(adminID int64) bool {
 // This means 20 files forwarded in rapid succession produce exactly one
 // feedback message to the admin, not 20.
 //
-// onFlush is called from a background goroutine; it must not hold s.mu.
+// onFlush is called from a background goroutine; it must not hold s.mu. It
+// receives the id of the session the files belong to.
 func (s *SessionStore) AppendAndDebounce(
 	adminID int64,
 	msg BundleMessage,
 	delay time.Duration,
-	onFlush func(msgs []BundleMessage),
+	onFlush func(sessionID int64, msgs []BundleMessage),
 ) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -81,11 +97,12 @@ func (s *SessionStore) AppendAndDebounce(
 		}
 		snapshot := make([]BundleMessage, len(sess2.messages))
 		copy(snapshot, sess2.messages)
+		sid := sess2.id
 		sess2.debounceTimer = nil
 		s.mu.Unlock()
 
 		sortBundleMessages(snapshot)
-		onFlush(snapshot)
+		onFlush(sid, snapshot)
 	})
 
 	return true

@@ -142,14 +142,21 @@ func (b *Bot) cmdBegin(m *tgbotapi.Message) {
 // ── /done ─────────────────────────────────────────────────────────────────────
 
 func (b *Bot) cmdDone(m *tgbotapi.Message) {
-	msgs := b.sessions.End(m.From.ID)
+	text, _ := b.finalizeBundle(m.From.ID)
+	b.reply(m, text)
+}
+
+// finalizeBundle ends uid's active session, sorts the queued files, saves the
+// bundle, and returns the MarkdownV2 reply along with whether the save
+// succeeded. It is shared by /done and the ✅ Done inline button so both paths
+// behave identically.
+func (b *Bot) finalizeBundle(uid int64) (text string, saved bool) {
+	msgs := b.sessions.End(uid)
 	if msgs == nil {
-		b.reply(m, "⚠️ No active bundle\\. Start one with `/begin`\\.")
-		return
+		return "⚠️ No active bundle\\. Start one with `/begin`\\.", false
 	}
 	if len(msgs) == 0 {
-		b.reply(m, "⚠️ Bundle is empty — you didn't send any files\\. Use `/begin` to start again\\.")
-		return
+		return "⚠️ Bundle is empty — you didn't send any files\\. Use `/begin` to start again\\.", false
 	}
 
 	// Sort files alphabetically / numerically before persisting so that
@@ -161,11 +168,10 @@ func (b *Bot) cmdDone(m *tgbotapi.Message) {
 	code, err := b.db.InsertBundle(msgs)
 	if err != nil {
 		log.Printf("InsertBundle error: %v", err)
-		b.reply(m, "⚠️ Failed to save bundle\\. Please try again\\.")
-		return
+		return "⚠️ Failed to save bundle\\. Please try again\\.", false
 	}
 
-	b.reply(m, fmt.Sprintf(
+	return fmt.Sprintf(
 		"✅ *Bundle saved\\!*\n\n"+
 			"Code: `%s`\n"+
 			"Files: *%d*\n\n"+
@@ -174,7 +180,7 @@ func (b *Bot) cmdDone(m *tgbotapi.Message) {
 			"🔗 `https://t\\.me/%s?start=%s`",
 		code, len(msgs), code,
 		escMD(b.api.Self.UserName), code,
-	))
+	), true
 }
 
 // ── /cancel ───────────────────────────────────────────────────────────────────
@@ -213,14 +219,14 @@ func (b *Bot) handleFileFromAdmin(m *tgbotapi.Message) {
 	// sent here. Instead, once a full second passes with no new file arriving,
 	// onFlush fires once with the complete sorted list — giving the admin a
 	// single, clean summary instead of N noisy "Added …" messages.
-	b.sessions.AppendAndDebounce(uid, msg, time.Second, func(sorted []BundleMessage) {
-		b.sendSortedList(chatID, sorted)
+	b.sessions.AppendAndDebounce(uid, msg, time.Second, func(sessionID int64, sorted []BundleMessage) {
+		b.sendSortedList(chatID, sessionID, sorted)
 	})
 }
 
 // sendSortedList sends the admin a single message listing all queued files in
 // sorted order. Called by the debounce callback after the 1-second quiet window.
-func (b *Bot) sendSortedList(chatID int64, msgs []BundleMessage) {
+func (b *Bot) sendSortedList(chatID, sessionID int64, msgs []BundleMessage) {
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf(
 		"\U0001f4e6 *%d file%s queued \u2014 sorted order:*\n\n",
@@ -232,10 +238,12 @@ func (b *Bot) sendSortedList(chatID int64, msgs []BundleMessage) {
 			i+1, escMD(truncate(m.FileName, 50)),
 		))
 	}
-	sb.WriteString("\n_Send more files, or `/done` to save\\._")
+	sb.WriteString("\n_Send more files, or tap ✅ Done to save\\._")
 
 	out := tgbotapi.NewMessage(chatID, sb.String())
 	out.ParseMode = tgbotapi.ModeMarkdownV2
+	// One-tap save: the same action as typing /done, bound to this session.
+	out.ReplyMarkup = BuildDoneKeyboard(sessionID)
 	if _, err := b.api.Send(out); err != nil {
 		log.Printf("sendSortedList error: %v", err)
 	}
@@ -358,11 +366,19 @@ func (b *Bot) handleCallback(cq *tgbotapi.CallbackQuery) {
 	uid  := cq.From.ID
 	data := cq.Data
 
+	// A callback query must be answered exactly once; answering twice makes
+	// Telegram reject the second answer. Paths that need a popup alert answer
+	// themselves and set answered, everything else falls through to the
+	// silent acknowledgement below.
+	answered := false
 	defer func() {
-		b.api.Request(tgbotapi.NewCallback(cq.ID, ""))
+		if !answered {
+			b.api.Request(tgbotapi.NewCallback(cq.ID, ""))
+		}
 	}()
 
 	if !b.cfg.IsAdmin(uid) {
+		answered = true
 		b.api.Request(tgbotapi.NewCallbackWithAlert(cq.ID, "⛔ Admins only"))
 		return
 	}
@@ -370,6 +386,33 @@ func (b *Bot) handleCallback(cq *tgbotapi.CallbackQuery) {
 	switch {
 	case data == "noop":
 		return
+
+	case strings.HasPrefix(data, cbDonePrefix):
+		if cq.Message == nil {
+			return
+		}
+		// The button carries the id of the session it was sent for. If that
+		// session is finished (or replaced by a newer /begin) this button is
+		// stale: never let it finalise the bundle the admin is building now.
+		btnSession := int64(parseTrailingInt(data, cbDonePrefix))
+		current := b.sessions.SessionID(uid)
+		switch {
+		case current == 0:
+			answered = true
+			b.api.Request(tgbotapi.NewCallbackWithAlert(
+				cq.ID, "No active bundle — send /begin, then your files.",
+			))
+			b.clearKeyboard(cq.Message)
+			return
+		case btnSession != current:
+			answered = true
+			b.api.Request(tgbotapi.NewCallbackWithAlert(
+				cq.ID, "That button belongs to an earlier bundle — use /done or the newest summary.",
+			))
+			b.clearKeyboard(cq.Message)
+			return
+		}
+		b.handleDoneCallback(cq)
 
 	case data == "close":
 		b.api.Request(tgbotapi.NewDeleteMessage(cq.Message.Chat.ID, cq.Message.MessageID))
@@ -440,6 +483,38 @@ func (b *Bot) handleCallback(cq *tgbotapi.CallbackQuery) {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+// handleDoneCallback saves the current bundle on behalf of the ✅ Done button
+// attached to the queued-files summary, then reports the code in the chat —
+// exactly what /done does.
+func (b *Bot) handleDoneCallback(cq *tgbotapi.CallbackQuery) {
+	text, saved := b.finalizeBundle(cq.From.ID)
+	if saved {
+		// The button has served its purpose; strip it so this summary cannot
+		// trigger a second save.
+		b.clearKeyboard(cq.Message)
+	}
+
+	out := tgbotapi.NewMessage(cq.Message.Chat.ID, text)
+	out.ParseMode = tgbotapi.ModeMarkdownV2
+	if _, err := b.api.Send(out); err != nil {
+		log.Printf("handleDoneCallback error: %v", err)
+	}
+}
+
+// clearKeyboard removes the inline keyboard from a message (no-op if it has
+// none left).
+func (b *Bot) clearKeyboard(m *tgbotapi.Message) {
+	if m == nil {
+		return
+	}
+	empty := tgbotapi.NewInlineKeyboardMarkup()
+	if _, err := b.api.Request(
+		tgbotapi.NewEditMessageReplyMarkup(m.Chat.ID, m.MessageID, empty),
+	); err != nil {
+		log.Printf("clearKeyboard error: %v", err)
+	}
+}
 
 func (b *Bot) requireAdmin(m *tgbotapi.Message) bool {
 	if b.cfg.IsAdmin(m.From.ID) {

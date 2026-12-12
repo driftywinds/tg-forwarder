@@ -8,6 +8,10 @@ import (
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
+// cbDonePrefix prefixes the callback data sent by the ✅ Done button. The
+// numeric session id follows it so a stale button cannot save a newer bundle.
+const cbDonePrefix = "done:"
+
 func truncate(s string, max int) string {
 	if utf8.RuneCountInString(s) <= max {
 		return s
@@ -77,6 +81,19 @@ func BuildListKeyboard(bundles []*Bundle, page, totalPages int) tgbotapi.InlineK
 	))
 
 	return tgbotapi.NewInlineKeyboardMarkup(rows...)
+}
+
+// BuildDoneKeyboard is attached to the queued-files summary so the admin can
+// save the bundle with one tap instead of typing /done.
+func BuildDoneKeyboard(sessionID int64) tgbotapi.InlineKeyboardMarkup {
+	return tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData(
+				"✅ Done — save bundle",
+				fmt.Sprintf("%s%d", cbDonePrefix, sessionID),
+			),
+		),
+	)
 }
 
 func BuildConfirmDeleteOne(code string, fileCount int) tgbotapi.InlineKeyboardMarkup {

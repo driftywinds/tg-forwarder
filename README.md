@@ -22,6 +22,7 @@ Users retrieve files with `/send <code>` — they never see who uploaded the fil
 | **Bundle support** | One code can deliver multiple files, sent to the user in order |
 | **Automatic sorting** | Files in a bundle are always sorted in natural alphanumeric order at save time — `S01E02` before `S01E10`, regardless of the order Telegram forwarded them |
 | **Debounced bulk feedback** | When forwarding many files at once, the bot waits 1 second after the last file arrives before sending a single sorted summary — no per-file message spam |
+| **One-tap save** | That summary carries a **✅ Done** button, so finishing a bundle no longer requires typing `/done` |
 | **Anonymous delivery** | Uses `CopyMessage` (not `ForwardMessage`), so no source chat or uploader is ever revealed |
 | **Random codes** | Cryptographically random 9-char alphanumeric (`a–z`, `0–9`) via `crypto/rand`, collision-checked |
 | **Supported file types** | Documents, photos, videos, audio, voice notes, video notes, animations, stickers |
@@ -91,7 +92,7 @@ All config is via `.env` file (or plain environment variables):
 | Command | Description |
 |---|---|
 | `/begin` | Start a new bundle recording session |
-| `/done` | End the session, save the bundle, receive the code |
+| `/done` | End the session, save the bundle, receive the code (or tap the **✅ Done** button on the summary) |
 | `/cancel` | Discard the current bundle without saving |
 | `/listfiles` | Browse all stored bundles with inline pagination |
 | `/delete code1 [code2 …]` | Delete one or more bundles by code |
@@ -119,14 +120,15 @@ For single files the bot responds immediately. For bulk forwards (e.g. 20 files 
 ...
 20. `Heated_Rivalry_S01E20_...`
 
-Send more files, or /done to save.
+Send more files, or tap ✅ Done to save.
 ```
 Files are sorted using natural alphanumeric order — dot, dash and underscore separators are treated as equivalent, and numeric segments are compared as integers so `S01E09` always sorts before `S01E10`.
 
-When all files are sent:
+When all files are sent, tap the **✅ Done** button under that summary — or, if you prefer typing:
 ```
 /done
 ```
+Both do the same thing. The button is stripped from the summary once used. A leftover button from a finished or earlier bundle is safe to tap: it just shows a hint and is removed, and it can never save the bundle you are building now (every button is bound to the bundle it was sent for).
 The bot saves the bundle and replies with the code and a ready-to-share deep link:
 ```
 ✅ Bundle saved!
