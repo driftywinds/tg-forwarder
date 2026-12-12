@@ -1,2 +1,9 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Go tooling (gofmt, go mod tidy -diff) compares bytes, so a CRLF working tree
+# on Windows makes local checks disagree with CI for files that are actually
+# fine. Check these out as LF everywhere.
+*.go text eol=lf
+go.mod text eol=lf
+go.sum text eol=lf

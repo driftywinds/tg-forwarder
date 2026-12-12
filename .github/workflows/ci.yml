@@ -94,9 +94,7 @@ jobs:
 
           report="$RUNNER_TEMP/gofmt-report.txt"
           {
-            echo "gofmt exited with $rc"
-            echo
-            echo "Unformatted files:"
+            echo "gofmt -l listed files that need formatting (gofmt exit code: $rc):"
             printf '%s\n' "$listed"
             echo
             for f in $listed; do
