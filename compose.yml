@@ -1,10 +1,13 @@
 services:
   filestore-bot:
-    image: ghcr.io/driftywinds/forwarder
+    build: .
+    image: ghcr.io/driftywinds/forwarder:latest
     restart: unless-stopped
     env_file:
       - .env
     environment:
       DB_PATH: /app/data/filestore.db
     volumes:
+      # The container runs as UID 1000, so the host directory must be writable
+      # by that user:  sudo chown -R 1000:1000 ./data
       - ./data:/app/data

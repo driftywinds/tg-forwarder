@@ -1,0 +1,16 @@
+.git
+.github
+.gitignore
+.gitattributes
+LICENSE
+README.md
+compose.yml
+Dockerfile
+docker
+data
+*.db
+*.db-wal
+*.db-shm
+*.exe
+.env
+.env.*

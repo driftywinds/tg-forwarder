@@ -24,4 +24,10 @@ go.work.sum
 # env file
 .env
 
-filestore.db
+# SQLite database and its WAL sidecar files
+*.db
+*.db-wal
+*.db-shm
+
+# Docker bind mount
+data/
