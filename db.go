@@ -27,9 +27,10 @@ type BundleMessage struct {
 
 // Bundle is the top-level record for a code.
 type Bundle struct {
-	Code      string
-	FileCount int
-	CreatedAt time.Time
+	Code         string
+	FileCount    int
+	CreatedAt    time.Time
+	LastAccessed time.Time
 }
 
 type DB struct {
@@ -38,7 +39,14 @@ type DB struct {
 }
 
 func openDB(path string) (*DB, error) {
-	conn, err := sql.Open("sqlite", path+"?_journal_mode=WAL&_busy_timeout=5000")
+	// modernc.org/sqlite only understands the _pragma query parameter
+	// (_journal_mode/_busy_timeout are silently ignored), and pragmas are
+	// per-connection — so they must be set here, for every new connection:
+	//   journal_mode=WAL      concurrent readers do not block the writer
+	//   busy_timeout=5000     wait 5s for a lock instead of failing instantly
+	//   foreign_keys=1        ON DELETE CASCADE actually fires
+	dsn := path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	conn, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
@@ -65,8 +73,38 @@ func (db *DB) migrate() error {
 			position   INTEGER NOT NULL DEFAULT 0
 		);
 		CREATE INDEX IF NOT EXISTS idx_bm_code ON bundle_messages(code, position);
-		PRAGMA foreign_keys = ON;
 	`)
+	if err != nil {
+		return err
+	}
+
+	// Added after the first release: when a bundle was last retrieved.
+	return db.ensureColumn("bundles", "last_accessed_at", "TEXT")
+}
+
+// ensureColumn adds a column to an existing table when it is missing, so older
+// databases upgrade in place instead of needing to be deleted.
+func (db *DB) ensureColumn(table, column, typ string) error {
+	rows, err := db.conn.Query("SELECT name FROM pragma_table_info(?)", table)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	_, err = db.conn.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, typ))
 	return err
 }
 
@@ -169,19 +207,50 @@ func (db *DB) GetBundle(code string) ([]BundleMessage, error) {
 	return msgs, rows.Err()
 }
 
+// GetBundleMeta returns the bundle header (file count, timestamps), nil if the
+// code does not exist.
+func (db *DB) GetBundleMeta(code string) (*Bundle, error) {
+	var (
+		bun     Bundle
+		created string
+		last    sql.NullString
+	)
+	err := db.conn.QueryRow(`
+		SELECT b.code, COUNT(m.id), b.created_at, b.last_accessed_at
+		FROM bundles b
+		LEFT JOIN bundle_messages m ON m.code = b.code
+		WHERE b.code = ?
+		GROUP BY b.code
+	`, code).Scan(&bun.Code, &bun.FileCount, &created, &last)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	bun.CreatedAt, _ = time.Parse(time.RFC3339, created)
+	if last.Valid && last.String != "" {
+		bun.LastAccessed, _ = time.Parse(time.RFC3339, last.String)
+	}
+	return &bun, nil
+}
+
 func (db *DB) CountBundles() (int, error) {
 	var n int
 	err := db.conn.QueryRow("SELECT COUNT(*) FROM bundles").Scan(&n)
 	return n, err
 }
 
+// PageBundles returns one page of bundles, newest first. The code is the
+// tie-breaker so bundles created in the same second keep a stable order across
+// pages (otherwise paging can skip or repeat rows).
 func (db *DB) PageBundles(offset, limit int) ([]*Bundle, error) {
 	rows, err := db.conn.Query(`
-		SELECT b.code, COUNT(m.id) as file_count, b.created_at
+		SELECT b.code, COUNT(m.id) as file_count, b.created_at, b.last_accessed_at
 		FROM bundles b
 		LEFT JOIN bundle_messages m ON m.code = b.code
 		GROUP BY b.code
-		ORDER BY b.created_at DESC
+		ORDER BY b.created_at DESC, b.code DESC
 		LIMIT ? OFFSET ?
 	`, limit, offset)
 	if err != nil {
@@ -191,21 +260,37 @@ func (db *DB) PageBundles(offset, limit int) ([]*Bundle, error) {
 
 	var bundles []*Bundle
 	for rows.Next() {
-		var bun Bundle
-		var createdAt string
-		if err := rows.Scan(&bun.Code, &bun.FileCount, &createdAt); err != nil {
+		var (
+			bun     Bundle
+			created string
+			last    sql.NullString
+		)
+		if err := rows.Scan(&bun.Code, &bun.FileCount, &created, &last); err != nil {
 			return nil, err
 		}
-		bun.CreatedAt, _ = time.Parse(time.RFC3339, createdAt)
+		bun.CreatedAt, _ = time.Parse(time.RFC3339, created)
+		if last.Valid && last.String != "" {
+			bun.LastAccessed, _ = time.Parse(time.RFC3339, last.String)
+		}
 		bundles = append(bundles, &bun)
 	}
 	return bundles, rows.Err()
 }
 
+// TouchBundle records that a bundle was retrieved.
+func (db *DB) TouchBundle(code string) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	_, err := db.conn.Exec(
+		"UPDATE bundles SET last_accessed_at = ? WHERE code = ?",
+		time.Now().UTC().Format(time.RFC3339), code,
+	)
+	return err
+}
+
 func (db *DB) DeleteBundle(code string) (bool, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	db.conn.Exec("PRAGMA foreign_keys = ON")
 	res, err := db.conn.Exec("DELETE FROM bundles WHERE code = ?", code)
 	if err != nil {
 		return false, err
@@ -226,7 +311,6 @@ func (db *DB) DeleteBundles(codes []string) (int64, error) {
 		return 0, err
 	}
 	defer tx.Rollback()
-	tx.Exec("PRAGMA foreign_keys = ON")
 
 	stmt, err := tx.Prepare("DELETE FROM bundles WHERE code = ?")
 	if err != nil {
@@ -249,8 +333,21 @@ func (db *DB) DeleteBundles(codes []string) (int64, error) {
 func (db *DB) DeleteAllBundles() (int64, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	db.conn.Exec("PRAGMA foreign_keys = ON")
 	res, err := db.conn.Exec("DELETE FROM bundles")
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// DeleteExpired removes bundles created before cutoff.
+func (db *DB) DeleteExpired(cutoff time.Time) (int64, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	res, err := db.conn.Exec(
+		"DELETE FROM bundles WHERE created_at < ?",
+		cutoff.UTC().Format(time.RFC3339),
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -259,7 +356,7 @@ func (db *DB) DeleteAllBundles() (int64, error) {
 
 func (db *DB) CodesOnPage(offset, limit int) ([]string, error) {
 	rows, err := db.conn.Query(
-		"SELECT code FROM bundles ORDER BY created_at DESC LIMIT ? OFFSET ?",
+		"SELECT code FROM bundles ORDER BY created_at DESC, code DESC LIMIT ? OFFSET ?",
 		limit, offset,
 	)
 	if err != nil {
@@ -276,3 +373,6 @@ func (db *DB) CodesOnPage(offset, limit int) ([]string, error) {
 	}
 	return codes, rows.Err()
 }
+
+// Close releases the database handle.
+func (db *DB) Close() error { return db.conn.Close() }

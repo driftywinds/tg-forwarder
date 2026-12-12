@@ -13,6 +13,9 @@ type Config struct {
 	DBPath   string
 	PageSize int
 	ProxyURL string
+	// TTLDays deletes bundles this many days after creation. 0 keeps them
+	// forever (the default).
+	TTLDays int
 }
 
 func loadConfig() (*Config, error) {
@@ -54,12 +57,20 @@ func loadConfig() (*Config, error) {
 		}
 	}
 
+	ttlDays := 0
+	if raw := os.Getenv("BUNDLE_TTL_DAYS"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			ttlDays = n
+		}
+	}
+
 	return &Config{
 		BotToken: token,
 		AdminIDs: adminIDs,
 		DBPath:   dbPath,
 		PageSize: pageSize,
 		ProxyURL: os.Getenv("PROXY_URL"),
+		TTLDays:  ttlDays,
 	}, nil
 }
 
